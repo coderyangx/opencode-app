@@ -1,0 +1,62 @@
+name: Agent Ticket
+on:
+  workflow_dispatch:
+    inputs:
+      ticket: { description: Jira key, required: true, type: string }
+      base: { description: Base branch, required: true, type: string }
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TICKET: ${{ inputs.ticket }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.AGENT_APP_ID }}
+          private-key: ${{ secrets.AGENT_APP_KEY }}
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - name: Fetch ticket
+        env:
+          JIRA_AUTH: ${{ secrets.JIRA_AUTH }}
+        run: |
+          curl -sf -u "$JIRA_AUTH" "https://atlassian.net/rest/api/3/issue/$TICKET" > ticket.json
+      - id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.app.outputs.token }}
+          prompt: |
+            ticket.json 是 Jira ticket ${{ inputs.ticket }} 的内容，简报和计划已由开发确认。
+            1. 无法用测试复现，或改动涉及 登录、支付：
+               不改代码，status 返回 blocked 并说明原因。
+            2. 否则在分支 agent/${{ inputs.ticket }} 上实现并补测试，
+               跑受影响包的 lint、类型检查和测试，全部通过后本地 commit。
+            不要 push，不要开 PR。
+          claude_args: |
+            --model claude-opus-5-5
+            --max-turns 80
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(pnpm:*),Bash(git:*)"
+            --json-schema '{"type":"object","properties":{"status":{"enum":["done","blocked"]},"summary":{"type":"string"}},"required":["status","summary"]}'
+      - name: Open draft PR
+        if: fromJSON(steps.claude.outputs.structured_output || '{}').status == 'done'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SUMMARY: ${{ fromJSON(steps.claude.outputs.structured_output).summary }}
+        run: |
+          git push -u origin "agent/$TICKET"
+          gh pr create --draft --base "$BASE" --title "$TICKET: agent fix" --body "$SUMMARY"
